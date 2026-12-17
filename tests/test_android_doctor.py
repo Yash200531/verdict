@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import importlib.metadata
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -153,3 +158,89 @@ def test_allow_emulator_accepts_a_selected_emulator(monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "OK   device: emulator-5554 (emulator)" in result.output
+
+
+_BLOCKED_IMPORT_DOCTOR = textwrap.dedent(
+    """
+    import sys
+
+    blocked = sys.argv[1]
+    names = {name for name in blocked.split(",") if name}
+
+
+    class Blocker:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname.split(".")[0] in names:
+                raise ModuleNotFoundError(f"No module named '{fullname}'")
+            return None
+
+
+    sys.meta_path.insert(0, Blocker())
+    for module in list(sys.modules):
+        if module.split(".")[0] in names:
+            del sys.modules[module]
+
+    # A truly absent package has no importable module and no distribution
+    # metadata, so simulate both halves of "not installed".
+    import importlib.metadata
+
+    real_version = importlib.metadata.version
+
+
+    def fake_version(name):
+        if name in names:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return real_version(name)
+
+
+    from verdict.device_state import android_doctor
+
+    android_doctor.run_android_doctor.__defaults__ = (
+        android_doctor.subprocess_runner,
+        fake_version,
+    )
+
+    from click.testing import CliRunner
+
+    from verdict.agent_interface import cli
+
+    result = CliRunner().invoke(cli.main, ["doctor", "android"])
+    print(result.output)
+    print("EXIT_CODE", result.exit_code)
+    print("EXCEPTION", repr(result.exception))
+    """
+)
+
+
+@pytest.mark.parametrize(
+    ("blocked", "missing"),
+    [
+        ("uiautomator2", ("uiautomator2",)),
+        ("adbutils", ("adbutils",)),
+        ("uiautomator2,adbutils", ("uiautomator2", "adbutils")),
+    ],
+)
+def test_doctor_starts_when_an_android_package_cannot_be_imported(blocked, missing):
+    # Regression test: the CLI must start (in a fresh interpreter, with the
+    # package import blocked) and report FAIL + exit 2, instead of crashing
+    # with ModuleNotFoundError before Click starts. Mocking package metadata
+    # in this process cannot catch that, because the CLI is already imported.
+    env = dict(os.environ)
+    src = str(Path(android_doctor.__file__).resolve().parents[2])
+    env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+
+    done = subprocess.run(
+        [sys.executable, "-c", _BLOCKED_IMPORT_DOCTOR, blocked],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert "EXIT_CODE 2" in done.stdout
+    assert "ModuleNotFoundError" not in done.stdout + done.stderr
+    for package in missing:
+        assert f"FAIL {package}: not installed" in done.stdout
+        assert "python -m pip install uiautomator2 adbutils" in done.stdout
